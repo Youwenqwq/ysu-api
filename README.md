@@ -1,181 +1,199 @@
 # ysu-api
 
-燕山大学统一身份认证（CAS）与教务系统的 FastAPI 第三方 API，是 [`ysu-sdk`](../ysu-sdk) 的
-HTTP 封装层。
+> [English](README.md) | [中文](README.zh-CN.md)
 
-- 暴露 SDK 的全部 CAS 登录流程（含验证码、SMS / cpdaily MFA）。
-- 暴露 SDK 的全部教务查询能力（成绩、统计 / 分布 / 排名、GPA、课表、考试、学籍、培养方案、
-  学业完成 / 预警、评教）。
+A FastAPI third-party HTTP layer over Yanshan University's unified
+authentication (CAS) and academic systems — the network wrapper around
+[`ysu-sdk`](../ysu-sdk).
 
-## 设计原则
+- Exposes the SDK's full CAS login flow, including CAPTCHA and SMS / cpdaily MFA.
+- Exposes the SDK's full academic-system surface: grades, statistics /
+  distribution / ranking, GPA, schedule, exams, student profile, training
+  plan, academic completion / warnings, and course evaluation.
 
-- **无状态**：服务端不持有任何用户凭据；每次请求通过 `X-CAS-Credential` Header 携带
-  Base64 编码的 CAS cookie JSON（即 `CASCredential.to_json()` 的产出）。
-- **错误透传**：SDK 抛出的 `CASError` / `JWXTError` 体系会被映射为带 `code` 字段的
-  HTTP 响应（详见「错误模型」），便于客户端按业务码分支处理。
-- **写操作仅评教**：与 SDK 一致，唯一会修改服务端状态的接口是 `POST /jwxt/evaluation/submit`。
+## Design principles
 
-## 安装
+- **Stateless.** The server never holds user credentials. Every request
+  carries a Base64-encoded CAS cookie JSON (the output of
+  `CASCredential.to_json()`) in the `X-CAS-Credential` header.
+- **Error pass-through.** `CASError` / `JWXTError` raised by the SDK are
+  mapped into HTTP responses with a `code` field (see [Error model](#error-model)),
+  so clients can branch on a business code rather than parse messages.
+- **Only evaluation writes.** Like the SDK, the only endpoint that mutates
+  server state is `POST /jwxt/evaluation/submit`.
 
-需要 Python ≥ 3.12 与 [`uv`](https://docs.astral.sh/uv/)。`ysu-sdk` 需以 editable
-方式从本仓库的兄弟目录安装：
+## Install
+
+Requires Python ≥ 3.12 and [`uv`](https://docs.astral.sh/uv/). `ysu-sdk`
+must be installed editable from its sibling directory:
 
 ```bash
 uv pip install -e ../ysu-sdk
 uv pip install -e .
 ```
 
-## 启动
+## Run
 
 ```bash
 uv run python -m ysu_api.main
 ```
 
-服务默认监听 `0.0.0.0:11920`，启动后访问 <http://localhost:11920/docs> 查看
-Swagger UI，或 <http://localhost:11920/redoc> 查看 ReDoc。
+The service binds `0.0.0.0:11920` by default. Once running, open
+<http://localhost:11920/docs> for Swagger UI or
+<http://localhost:11920/redoc> for ReDoc.
 
-也可以直接用 uvicorn 启动（生产场景推荐）：
+For production, drive uvicorn directly:
 
 ```bash
 uv run uvicorn ysu_api.main:app --host 0.0.0.0 --port 11920
 ```
 
-### 环境变量
+### Environment variables
 
-| 变量 | 默认 | 说明 |
+| Variable | Default | Notes |
 | --- | --- | --- |
-| `YSU_API_HOST` | `0.0.0.0` | 仅当通过 `python -m ysu_api.main` 启动时生效 |
-| `YSU_API_PORT` | `11920` | 同上 |
-| `YSU_API_RELOAD` | `0` | 设为 `1` 开启 uvicorn 热重载（开发用） |
-| `YSU_API_LOG_LEVEL` | `INFO` | 标准 logging 级别名 |
-| `YSU_API_CORS_ORIGINS` | *未设* | 逗号分隔的允许来源；不设则**不**启用 CORS。设为 `*` 会自动关闭 `allow_credentials` 以遵循浏览器策略 |
+| `YSU_API_HOST` | `0.0.0.0` | Only honored when launched via `python -m ysu_api.main`. |
+| `YSU_API_PORT` | `11920` | Same as above. |
+| `YSU_API_RELOAD` | `0` | Set to `1` to enable uvicorn autoreload (development only). |
+| `YSU_API_LOG_LEVEL` | `INFO` | Standard `logging` level name. |
+| `YSU_API_CORS_ORIGINS` | *unset* | Comma-separated allow-list. Leaving it unset disables `CORSMiddleware` entirely. Setting it to `*` turns off `allow_credentials` to comply with browser policy. |
 
-## 认证流程
+## Authentication flows
 
-API 的两条登录路径完全沿用 SDK 的设计：可以一次性提交，也可以分步走以适配 Web 前端。
+The API exposes both of the SDK's login paths so callers can pick whichever
+fits — one-shot for CLIs, step-by-step for browser front-ends.
 
-### 方式一：一次性登录（`POST /auth/login`）
+### Option A — one-shot login (`POST /auth/login`)
 
-适合 CLI / 脚本：拿到用户密码与 MFA 验证码后单次完成。
+Submit everything (password, CAPTCHA, MFA code) in a single request.
+Convenient for CLIs and scripts.
 
 ```bash
 curl -sX POST http://localhost:11920/auth/login \
   -H 'Content-Type: application/json' \
   -d '{
-    "username": "<学号>",
-    "password": "<密码>",
+    "username": "<student id>",
+    "password": "<password>",
     "captcha": "",
-    "mfa_code": "<手机验证码>",
+    "mfa_code": "<sms code>",
     "mfa_method": "cpdaily"
   }'
 # → {"credential": "<base64-json>"}
 ```
 
-若服务端要求验证码而 `captcha` 为空 → 返回 `403 NEED_CAPTCHA`，先调用
-`POST /auth/captcha` 拿到 Base64 PNG 后再重试。
+If the server requires CAPTCHA and `captcha` is empty → `403 NEED_CAPTCHA`.
+Call `POST /auth/captcha` to fetch a Base64 PNG, then retry.
 
-若服务端要求 MFA 而 `mfa_code` 为空 → 返回 `403 MFA_REQUIRED`。
+If the server requires MFA and `mfa_code` is empty → `403 MFA_REQUIRED`.
 
-### 方式二：分步登录（适合 Web 前端）
+### Option B — stepped login (web front-ends)
 
-适用于无法在同一请求里完成「读取用户密码 → 弹 MFA 输入框 → 再次提交」的场景。
+Use this when you cannot complete "ask for password → prompt for MFA →
+resubmit" inside a single request.
 
 ```text
-1. POST /auth/captcha          → 必要时拿到图形验证码
-2. POST /auth/login/step1      → 提交用户名 / 密码 (/ 验证码)
-                                  - authenticated=true → 已得 credential，结束
-                                  - needs_mfa=true     → 拿到临时 credential，进入 3
-3. POST /auth/login/mfa/request  (Header: X-CAS-Credential)  → 请服务端下发短信
-4. POST /auth/login/mfa/submit   (Header: X-CAS-Credential)  → 提交验证码，拿到正式 credential
+1. POST /auth/captcha             → fetch a CAPTCHA image if needed
+2. POST /auth/login/step1         → submit username / password (/ captcha)
+                                     - authenticated=true → full credential returned, done
+                                     - needs_mfa=true     → temporary credential returned, go to 3
+3. POST /auth/login/mfa/request   (header: X-CAS-Credential) → ask server to send SMS
+4. POST /auth/login/mfa/submit    (header: X-CAS-Credential) → submit code, receive final credential
 ```
 
-得到的 `credential` 字符串就是后续所有教务接口的认证凭据，请通过
-`X-CAS-Credential` Header 携带：
+The returned `credential` string is the auth token for every academic
+endpoint, carried via `X-CAS-Credential`:
 
 ```bash
 curl -s http://localhost:11920/jwxt/student/info \
   -H "X-CAS-Credential: $CREDENTIAL"
 ```
 
-凭据可在客户端持久化（如浏览器 `localStorage`），过期时会从教务接口收到
-`401 not authenticated`，重新走登录流程即可。
+Clients can persist it (e.g. browser `localStorage`). When it expires,
+academic endpoints return `401 not authenticated` — run the login flow again.
 
-## API 速览
+## API overview
 
-完整规格见运行后的 `/docs`。下列只列分类与代表性端点。
+The full schema is served at `/docs`. The tables below list endpoints by
+category.
 
-### 认证 / 凭据 (`/auth`)
+### Auth / credentials (`/auth`)
 
-| 端点 | 用途 |
+| Endpoint | Purpose |
 | --- | --- |
-| `POST /auth/captcha` | 取图形验证码（如服务端需要） |
-| `POST /auth/login` | 一次性登录 |
-| `POST /auth/login/step1` | 分步登录 - 提交账号密码 |
-| `POST /auth/login/mfa/request` | 分步登录 - 请求 MFA 验证码 |
-| `POST /auth/login/mfa/submit` | 分步登录 - 提交 MFA 验证码 |
-| `GET  /auth/status` | 检查 credential 是否仍有效 |
+| `POST /auth/captcha` | Fetch a CAPTCHA image when the server requires one. |
+| `POST /auth/login` | One-shot login. |
+| `POST /auth/login/step1` | Stepped login — submit credentials. |
+| `POST /auth/login/mfa/request` | Stepped login — request MFA code. |
+| `POST /auth/login/mfa/submit` | Stepped login — submit MFA code. |
+| `GET  /auth/status` | Check whether a credential is still valid. |
 
-### 教务系统 (`/jwxt`)
+### Academic system (`/jwxt`)
 
-所有 `/jwxt/*` 端点均要求 `X-CAS-Credential` Header。
+Every `/jwxt/*` endpoint requires the `X-CAS-Credential` header.
 
-| 端点 | 用途 |
+| Endpoint | Purpose |
 | --- | --- |
-| `GET  /jwxt/student/info` | 学生基本信息 |
-| `GET  /jwxt/grades` | 成绩查询（分页 / 按学期 / 按课程名过滤） |
-| `GET  /jwxt/gpa` | 学分绩点统计 |
-| `GET  /jwxt/grades/statistics` | 成绩统计（教学班或课程总体） |
-| `GET  /jwxt/grades/distribution` | 成绩分布（按等级分桶） |
-| `GET  /jwxt/grades/ranking` | 学生成绩排名 |
-| `GET  /jwxt/schedule` | 理论课表 |
-| `GET  /jwxt/schedule/experimental` | 实验选课课表 |
-| `GET  /jwxt/schedule/unscheduled` | 未排课程列表 |
-| `GET  /jwxt/class-periods` | 课表节次配置 |
-| `GET  /jwxt/term-calendar` | 学期校历 |
-| `GET  /jwxt/current-week` | 当前 / 指定日期所属教学周 |
-| `GET  /jwxt/exams` | 考试安排 |
-| `GET  /jwxt/training-plan` | 培养方案课程列表 |
-| `GET  /jwxt/academic-completion` | 学业完成情况 |
-| `GET  /jwxt/academic-warnings` | 学业预警 |
-| `GET  /jwxt/evaluation/types` | 评教类型与待评数量 |
-| `GET  /jwxt/evaluation/pending` | 指定类型下的待评任务列表 |
-| `GET  /jwxt/evaluation/detail` | 评教问卷题目 |
-| `POST /jwxt/evaluation/calculate-score` | 答案预检（不写库） |
-| `POST /jwxt/evaluation/submit` | 提交答卷（**唯一写接口，不可撤回**） |
+| `GET  /jwxt/student/info` | Student profile. |
+| `GET  /jwxt/grades` | Grades query (paginated, filterable by term / course name). |
+| `GET  /jwxt/gpa` | Credit and GPA summary. |
+| `GET  /jwxt/grades/statistics` | Grade statistics (by teaching class or whole course). |
+| `GET  /jwxt/grades/distribution` | Grade distribution bucketed by letter grade. |
+| `GET  /jwxt/grades/ranking` | Student's rank within a class or course. |
+| `GET  /jwxt/schedule` | Lecture schedule. |
+| `GET  /jwxt/schedule/experimental` | Lab / experiment schedule. |
+| `GET  /jwxt/schedule/unscheduled` | Courses not yet placed on the timetable. |
+| `GET  /jwxt/class-periods` | Class period (bell) configuration. |
+| `GET  /jwxt/term-calendar` | Term calendar. |
+| `GET  /jwxt/current-week` | Current (or given-date) teaching week. |
+| `GET  /jwxt/exams` | Exam arrangements. |
+| `GET  /jwxt/training-plan` | Training plan course list. |
+| `GET  /jwxt/academic-completion` | Academic completion progress. |
+| `GET  /jwxt/academic-warnings` | Academic warnings. |
+| `GET  /jwxt/evaluation/types` | Evaluation categories and pending counts. |
+| `GET  /jwxt/evaluation/pending` | Pending evaluation tasks within a category. |
+| `GET  /jwxt/evaluation/detail` | Evaluation questionnaire detail. |
+| `POST /jwxt/evaluation/calculate-score` | Pre-check answers without writing. |
+| `POST /jwxt/evaluation/submit` | Submit the questionnaire (**only write endpoint, irreversible**). |
 
-成绩统计、分布、排名三个端点共用同一套调度规则：`class_id` 与 `course_code`
-**必须二选一**。两者都传或都不传都会按 SDK 行为抛 `JWXTBusinessError` /
-`ValueError`（前者会被映射为 422）。
+`grades/statistics`, `grades/distribution`, and `grades/ranking` share one
+dispatch rule: **exactly one of `class_id` or `course_code`** must be
+provided. Passing both or neither follows the SDK and raises
+`JWXTBusinessError` / `ValueError` (the former maps to HTTP 422).
 
-## 错误模型
+## Error model
 
-SDK 异常会被统一映射成下面这套响应（详见 `ysu_api/exc_handlers.py`）：
+SDK exceptions are normalized into the response shape below (see
+`ysu_api/exc_handlers.py`):
 
-| HTTP | `code` | 触发条件 |
+| HTTP | `code` | Trigger |
 | ---: | --- | --- |
-| 401 | *(none)* | `NotAuthenticatedError` / `LoginFailedError` / `NotLoggedInError`：凭据缺失或失效 |
-| 403 | `NEED_CAPTCHA` | 一次性登录时未带验证码 |
-| 403 | `MFA_REQUIRED` | 一次性登录时未带 MFA 验证码 |
-| 403 | `MFA_FAILED` | MFA 验证码错误 / 过期 |
-| 422 | `<EMAP code>` | `JWXTBusinessError`：服务端业务规则拒绝（如「未到评教时间」） |
-| 429 | `IP_BLOCKED` | 认证网关临时封禁当前 IP |
-| 500 | `CAS_ERROR` | CAS 体系其他未分类异常 |
-| 502 | `CAS_PROTOCOL_ERROR` | CAS 响应格式异常 |
-| 502 | `JWXT_PROTOCOL_ERROR` | 教务系统响应格式异常（非 JSON / envelope 残缺等） |
+| 401 | *(none)* | `NotAuthenticatedError` / `LoginFailedError` / `NotLoggedInError`: missing or expired credential. |
+| 403 | `NEED_CAPTCHA` | One-shot login without a CAPTCHA when one is required. |
+| 403 | `MFA_REQUIRED` | One-shot login without an MFA code when one is required. |
+| 403 | `MFA_FAILED` | MFA code is wrong or expired. |
+| 422 | `<EMAP code>` | `JWXTBusinessError`: business-rule rejection (e.g. "evaluation window not open"). |
+| 429 | `IP_BLOCKED` | The auth gateway has temporarily banned this IP. |
+| 500 | `CAS_ERROR` | Other uncategorized CAS exceptions. |
+| 502 | `CAS_PROTOCOL_ERROR` | Malformed CAS response. |
+| 502 | `JWXT_PROTOCOL_ERROR` | Malformed academic-system response (non-JSON, broken envelope, etc.). |
 
-响应体形如：
+Body shape:
 
 ```json
 {"detail": "human-readable message", "code": "NEED_CAPTCHA"}
 ```
 
-`code` 仅在上表中给出时存在；客户端建议优先按 `code` 分支，把 `detail` 留给展示。
+`code` is only present for rows in the table above. Clients should branch
+on `code` and surface `detail` for display.
 
-## 安全注意事项
+## Security notes
 
-- **凭据保护**：`credential` 等价于活动会话 cookie，泄漏后任何人都能以该账号身份调用
-  教务接口。在 HTTPS 传输之外，客户端应像保护 access token 一样保管。
-- **默认不开 CORS**：`YSU_API_CORS_ORIGINS` 未设置时不挂载 `CORSMiddleware`。
-  浏览器前端部署时再按需配置白名单。
-- **凭据 Header 仅在必要时发送**：`/auth/login` 与 `/auth/login/step1` 不读取
-  `X-CAS-Credential`，可避免凭据穿过未登录路径。
+- **Treat the credential like a session cookie.** Anyone holding it can
+  impersonate the student against academic endpoints. Beyond TLS in
+  transit, clients should guard it as carefully as an access token.
+- **CORS is off by default.** Without `YSU_API_CORS_ORIGINS`,
+  `CORSMiddleware` is not mounted. Configure the allow-list explicitly
+  when deploying behind a browser front-end.
+- **The credential header is read only when necessary.** `/auth/login`
+  and `/auth/login/step1` ignore `X-CAS-Credential`, so the credential
+  never traverses pre-login paths.
