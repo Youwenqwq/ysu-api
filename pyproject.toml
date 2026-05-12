@@ -7,13 +7,15 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
+    "ysu-sdk",
 ]
-
-# ysu-sdk 为本地 editable 依赖，请手动安装：
-#   uv pip install -e ../ysu-sdk
 
 [tool.hatch.build.targets.wheel]
 packages = ["ysu_api"]
+
+# 需要手动导入 ysu-sdk 包
+[tool.uv.sources]
+ysu-sdk = { path = "../ysu-sdk" }
 
 [build-system]
 requires = ["hatchling"]

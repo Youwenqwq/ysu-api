@@ -15,7 +15,12 @@ authentication (CAS) and academic systems — the network wrapper around
 
 - **Stateless.** The server never holds user credentials. Every request
   carries a Base64-encoded CAS cookie JSON (the output of
-  `CASCredential.to_json()`) in the `X-CAS-Credential` header.
+  `CASCredential.to_json()`) in the `X-CAS-Credential` header, and an
+  optional `X-JWXT-Session` header for jwxt-domain cookies.
+- **Session rotation.** After each request the server may return updated
+  `X-CAS-Credential` / `X-JWXT-Session` response headers (via
+  `SessionRotationMiddleware`). Clients should read and persist them to
+  minimize CAS round-trips.
 - **Error pass-through.** `CASError` / `JWXTError` raised by the SDK are
   mapped into HTTP responses with a `code` field (see [Error model](#error-model)),
   so clients can branch on a business code rather than parse messages.
@@ -24,11 +29,13 @@ authentication (CAS) and academic systems — the network wrapper around
 
 ## Install
 
-Requires Python ≥ 3.12 and [`uv`](https://docs.astral.sh/uv/). `ysu-sdk`
-must be installed editable from its sibling directory:
+Requires Python ≥ 3.12 and [`uv`](https://docs.astral.sh/uv/).
+`ysu-sdk` is declared as a path dependency in `pyproject.toml` and resolved
+automatically by uv:
 
 ```bash
-uv pip install -e ../ysu-sdk
+uv sync
+# or
 uv pip install -e .
 ```
 
@@ -101,15 +108,20 @@ resubmit" inside a single request.
 ```
 
 The returned `credential` string is the auth token for every academic
-endpoint, carried via `X-CAS-Credential`:
+endpoint, carried via `X-CAS-Credential`. You may also supply an
+`X-JWXT-Session` header (see [Session rotation](#session-rotation)) to skip
+the CAS `authorize` cold path:
 
 ```bash
 curl -s http://localhost:11920/jwxt/student/info \
-  -H "X-CAS-Credential: $CREDENTIAL"
+  -H "X-CAS-Credential: $CREDENTIAL" \
+  -H "X-JWXT-Session: $JWXT_SESSION"
 ```
 
-Clients can persist it (e.g. browser `localStorage`). When it expires,
-academic endpoints return `401 not authenticated` — run the login flow again.
+Clients should persist both headers (e.g. browser `localStorage`) and
+update them from **every** response (see [Session rotation](#session-rotation)
+below). When the credential expires, academic endpoints return
+`401 not authenticated` — run the login flow again.
 
 ## API overview
 
@@ -129,7 +141,8 @@ category.
 
 ### Academic system (`/jwxt`)
 
-Every `/jwxt/*` endpoint requires the `X-CAS-Credential` header.
+Every `/jwxt/*` endpoint requires the `X-CAS-Credential` header and
+optionally accepts `X-JWXT-Session` (see [Session rotation](#session-rotation)).
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -160,6 +173,26 @@ dispatch rule: **exactly one of `class_id` or `course_code`** must be
 provided. Passing both or neither follows the SDK and raises
 `JWXTBusinessError` / `ValueError` (the former maps to HTTP 422).
 
+## Session rotation
+
+During a request the SDK may refresh CAS-domain cookies (e.g. `happyVoyage`)
+or jwxt-domain cookies (`JSESSIONID`, `_WEU`). To keep these updates on the
+client side, `SessionRotationMiddleware` writes the latest snapshots back
+into **every** response:
+
+| Response header | Content |
+| --- | --- |
+| `X-CAS-Credential` | Base64-encoded `CASCredential.to_json()` |
+| `X-JWXT-Session` | Base64-encoded `JWXTSession.to_json()` (only when non-empty) |
+
+Clients **must** read these headers after each API call and overwrite their
+local copy. Supplying a stale `X-JWXT-Session` is safe — the server falls
+back to the cold path (one extra CAS `authorize` call), but persisting the
+fresh values eliminates most round-trips to `cer.ysu.edu.cn`.
+
+When `YSU_API_CORS_ORIGINS` is configured, both headers are already listed
+in `expose_headers` so browser JS can read them.
+
 ## Error model
 
 SDK exceptions are normalized into the response shape below (see
@@ -188,9 +221,10 @@ on `code` and surface `detail` for display.
 
 ## Security notes
 
-- **Treat the credential like a session cookie.** Anyone holding it can
-  impersonate the student against academic endpoints. Beyond TLS in
-  transit, clients should guard it as carefully as an access token.
+- **Treat both headers as session cookies.** Anyone holding
+  `X-CAS-Credential` or `X-JWXT-Session` can impersonate the student.
+  Beyond TLS in transit, clients should guard them as carefully as access
+  tokens.
 - **CORS is off by default.** Without `YSU_API_CORS_ORIGINS`,
   `CORSMiddleware` is not mounted. Configure the allow-list explicitly
   when deploying behind a browser front-end.

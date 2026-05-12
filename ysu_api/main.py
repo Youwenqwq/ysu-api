@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from ysu_api import __version__
 from ysu_api.exc_handlers import register_exception_handlers
+from ysu_api.middleware import SessionRotationMiddleware
 from ysu_api.routers import auth_router, jwxt_router
 
 logging.basicConfig(
@@ -31,10 +32,17 @@ def _build_app() -> FastAPI:
 
     register_exception_handlers(app)
 
+    # 会话旋转中间件：把业务过程中可能更新的 CAS / JWXT 凭据写回响应头。
+    # Starlette 中间件后入先出 —— 先注册它即让它包裹在 CORS 之内：路由 → 本
+    # 中间件（写 header）→ CORS（暴露 header 给浏览器 JS）。
+    app.add_middleware(SessionRotationMiddleware)
+
     # CORS 配置走环境变量：
     # - ``YSU_API_CORS_ORIGINS``：逗号分隔的来源白名单；为空时关闭跨域。
     #   出于安全考虑禁止 ``*`` 与凭据共用 —— 显式设为 ``*`` 时会自动关闭
     #   ``allow_credentials``，避免触发浏览器策略冲突。
+    # - ``expose_headers``：必须显式声明 ``X-CAS-Credential`` /
+    #   ``X-JWXT-Session``，否则浏览器 JS 读不到会话旋转中间件写的响应头。
     origins = _split_csv(os.getenv("YSU_API_CORS_ORIGINS", ""))
     if origins:
         allow_credentials = "*" not in origins
@@ -44,6 +52,7 @@ def _build_app() -> FastAPI:
             allow_credentials=allow_credentials,
             allow_methods=["*"],
             allow_headers=["*"],
+            expose_headers=["X-CAS-Credential", "X-JWXT-Session"],
         )
 
     app.include_router(auth_router, prefix="/auth")

@@ -12,18 +12,23 @@ HTTP 封装层。
 ## 设计原则
 
 - **无状态**：服务端不持有任何用户凭据；每次请求通过 `X-CAS-Credential` Header 携带
-  Base64 编码的 CAS cookie JSON（即 `CASCredential.to_json()` 的产出）。
+  Base64 编码的 CAS cookie JSON（即 `CASCredential.to_json()` 的产出），并可附带
+  `X-JWXT-Session` Header 传递 jwxt 域 cookie。
+- **会话旋转**：每次请求结束后，服务端可能通过响应头回传更新后的
+  `X-CAS-Credential` / `X-JWXT-Session`（由 `SessionRotationMiddleware` 实现）。
+  客户端应读取并持久化它们，以减少 CAS 往返。
 - **错误透传**：SDK 抛出的 `CASError` / `JWXTError` 体系会被映射为带 `code` 字段的
   HTTP 响应（详见「错误模型」），便于客户端按业务码分支处理。
 - **写操作仅评教**：与 SDK 一致，唯一会修改服务端状态的接口是 `POST /jwxt/evaluation/submit`。
 
 ## 安装
 
-需要 Python ≥ 3.12 与 [`uv`](https://docs.astral.sh/uv/)。`ysu-sdk` 需以 editable
-方式从本仓库的兄弟目录安装：
+需要 Python ≥ 3.12 与 [`uv`](https://docs.astral.sh/uv/)。
+`ysu-sdk` 已在 `pyproject.toml` 中声明为 path 依赖，由 uv 自动解析：
 
 ```bash
-uv pip install -e ../ysu-sdk
+uv sync
+# 或
 uv pip install -e .
 ```
 
@@ -92,15 +97,18 @@ curl -sX POST http://localhost:11920/auth/login \
 ```
 
 得到的 `credential` 字符串就是后续所有教务接口的认证凭据，请通过
-`X-CAS-Credential` Header 携带：
+`X-CAS-Credential` Header 携带。也可额外提供 `X-JWXT-Session` Header
+（详见下方「会话旋转」）以跳过 CAS `authorize` 冷路径：
 
 ```bash
 curl -s http://localhost:11920/jwxt/student/info \
-  -H "X-CAS-Credential: $CREDENTIAL"
+  -H "X-CAS-Credential: $CREDENTIAL" \
+  -H "X-JWXT-Session: $JWXT_SESSION"
 ```
 
-凭据可在客户端持久化（如浏览器 `localStorage`），过期时会从教务接口收到
-`401 not authenticated`，重新走登录流程即可。
+客户端应同时持久化两个 Header（如浏览器 `localStorage`），并在**每次**
+请求后从响应头读取最新值更新本地存储（详见「会话旋转」）。凭据过期时教务
+接口会返回 `401 not authenticated`，重新走登录流程即可。
 
 ## API 速览
 
@@ -119,7 +127,8 @@ curl -s http://localhost:11920/jwxt/student/info \
 
 ### 教务系统 (`/jwxt`)
 
-所有 `/jwxt/*` 端点均要求 `X-CAS-Credential` Header。
+所有 `/jwxt/*` 端点均要求 `X-CAS-Credential` Header，并可选接受
+`X-JWXT-Session`（详见「会话旋转」）。
 
 | 端点 | 用途 |
 | --- | --- |
@@ -149,6 +158,24 @@ curl -s http://localhost:11920/jwxt/student/info \
 **必须二选一**。两者都传或都不传都会按 SDK 行为抛 `JWXTBusinessError` /
 `ValueError`（前者会被映射为 422）。
 
+## 会话旋转
+
+请求执行期间，SDK 可能刷新 CAS 域 cookie（如 `happyVoyage`）或 jwxt 域
+cookie（`JSESSIONID`、`_WEU`）。为了让客户端同步这些更新，
+`SessionRotationMiddleware` 会在**每次**响应中回传最新快照：
+
+| 响应头 | 内容 |
+| --- | --- |
+| `X-CAS-Credential` | Base64 编码的 `CASCredential.to_json()` |
+| `X-JWXT-Session` | Base64 编码的 `JWXTSession.to_json()`（仅非空时） |
+
+客户端**必须**在每次 API 调用后读取这些响应头并覆盖本地存储。即使传了过期
+的 `X-JWXT-Session` 也是安全的——服务端会自动降级到冷路径（多一次 CAS
+`authorize`），但持久化最新值能显著减少访问 `cer.ysu.edu.cn` 的频次。
+
+当配置了 `YSU_API_CORS_ORIGINS` 时，这两个响应头已加入 `expose_headers`，
+浏览器 JS 可以直接读取。
+
 ## 错误模型
 
 SDK 异常会被统一映射成下面这套响应（详见 `ysu_api/exc_handlers.py`）：
@@ -175,8 +202,9 @@ SDK 异常会被统一映射成下面这套响应（详见 `ysu_api/exc_handlers
 
 ## 安全注意事项
 
-- **凭据保护**：`credential` 等价于活动会话 cookie，泄漏后任何人都能以该账号身份调用
-  教务接口。在 HTTPS 传输之外，客户端应像保护 access token 一样保管。
+- **凭据保护**：`X-CAS-Credential` 与 `X-JWXT-Session` 均等价于活动会话 cookie，
+  泄漏后任何人都能以该账号身份调用教务接口。在 HTTPS 传输之外，客户端应像保护
+  access token 一样保管它们。
 - **默认不开 CORS**：`YSU_API_CORS_ORIGINS` 未设置时不挂载 `CORSMiddleware`。
   浏览器前端部署时再按需配置白名单。
 - **凭据 Header 仅在必要时发送**：`/auth/login` 与 `/auth/login/step1` 不读取
