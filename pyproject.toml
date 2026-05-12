@@ -1,6 +1,6 @@
 [project]
 name = "ysu-api"
-version = "0.1.0"
+version = "0.2.0"
 description = "燕山大学统一身份认证与教务系统 FastAPI 第三方 API"
 readme = "README.md"
 requires-python = ">=3.12"
